@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep CLIProxyAPI's per-request usage records and serve a dashboard over them.
 
-CLIProxyAPI (v7) publishes one record per request to a queue that readers drain
+CLIProxyAPI v8 publishes one record per request to a queue that readers drain
 destructively and that expires after `redis-usage-queue-retention-seconds`.
 This process drains that queue into SQLite every few seconds, so usage history
 survives, and serves an HTML dashboard plus a JSON API over the stored rows.
@@ -164,7 +164,7 @@ def store(db, records):
 
 
 def account_labels(payload):
-    """Extract auth_index -> label pairs from GET /auth-files, whatever its exact shape."""
+    """Extract auth_index -> label pairs from GET /credentials, whatever its exact shape."""
     files = payload.get("files", payload) if isinstance(payload, dict) else payload
     out = {}
     for f in files if isinstance(files, list) else []:
@@ -180,7 +180,7 @@ def account_labels(payload):
 
 class Management:
     def __init__(self, proxy_url, key_file):
-        self.base = proxy_url.rstrip("/") + "/v0/management"
+        self.base = proxy_url.rstrip("/") + "/v8/management"
         self.key_file = Path(key_file)
 
     def call(self, method, path, body=None):
@@ -196,8 +196,9 @@ class Management:
 
     def upstream(self, auth_index, url, headers):
         """GET an upstream URL with a credential's own token (the proxy fills in $TOKEN$)."""
-        resp = self.call("POST", "/api-call", {"auth_index": auth_index, "method": "GET", "url": url,
-                                               "header": headers})
+        resp = self.call("POST", "/requests/api-call", {
+            "auth_index": auth_index, "method": "GET", "url": url, "header": headers,
+        })
         if not 200 <= int(resp.get("status_code") or 0) < 300:
             raise ValueError(f"upstream {url} returned {resp.get('status_code')}")
         body = resp.get("body")
@@ -217,14 +218,14 @@ class Collector(threading.Thread):
     def drain(self, db):
         total = 0
         while True:
-            batch = self.api.get(f"/usage-queue?count={QUEUE_BATCH}") or []
+            batch = self.api.get(f"/observability/usage/queue?count={QUEUE_BATCH}") or []
             with db:
                 total += store(db, batch)
             if len(batch) < QUEUE_BATCH:
                 return total
 
     def refresh_accounts(self, db):
-        labels = account_labels(self.api.get("/auth-files"))
+        labels = account_labels(self.api.get("/credentials"))
         with db:
             db.executemany(
                 "INSERT INTO accounts (auth_index, label, updated) VALUES (?, ?, ?) "
@@ -349,7 +350,7 @@ class Prioritizer(threading.Thread):
         return codex_windows(self.api.upstream(f["auth_index"], CODEX_USAGE_URL, headers))
 
     def once(self, db):
-        files = self.api.get("/auth-files").get("files", [])
+        files = self.api.get("/credentials").get("files", [])
         groups = {}
         for f in files:
             provider = f.get("provider") or f.get("type")
@@ -374,7 +375,7 @@ class Prioritizer(threading.Thread):
             else:
                 for a in accounts:
                     if a["priority"] != wanted[a["name"]]:
-                        self.api.call("PATCH", "/auth-files/fields", {"name": a["name"], "priority": wanted[a["name"]]})
+                        self.api.call("PATCH", "/credentials/fields", {"name": a["name"], "priority": wanted[a["name"]]})
                         log.info("%s priority %s -> %s", a["name"], a["priority"], wanted[a["name"]])
                         a["priority"] = wanted[a["name"]]
             with db:

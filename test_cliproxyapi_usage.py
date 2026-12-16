@@ -127,10 +127,9 @@ class CollectorTests(Base):
 
             def do_GET(self):
                 seen_auth.append(self.headers.get("Authorization"))
-                if self.path.startswith("/v0/management/usage-queue"):
-                    n = int(self.path.split("count=")[1])
-                    body, queue[:n] = queue[:n], []
-                elif self.path == "/v0/management/auth-files":
+                if self.path == f"/v8/management/observability/usage/queue?count={u.QUEUE_BATCH}":
+                    body, queue[:u.QUEUE_BATCH] = queue[:u.QUEUE_BATCH], []
+                elif self.path == "/v8/management/credentials":
                     body = {"files": [{"auth_index": 1, "provider": "claude", "email": "vt@example.com"}]}
                 else:
                     self.send_response(404)
@@ -291,29 +290,30 @@ class PrioritizerTests(Base):
             {"name": "claude-d.json", "provider": "claude", "auth_index": "d", "priority": None},
         ]
         codex = {"a": 1791408823, "b": 1791046716}
+        patches = []
 
-        class Api:
-            patches = []
-
-            def get(self, path):
-                return {"files": files}
-
+        class Api(u.Management):
             def call(self, method, path, body=None):
-                self.patches.append(body)
-                return {"status": "ok"}
-
-            def upstream(self, auth_index, url, headers):
+                if (method, path) == ("GET", "/credentials"):
+                    return {"files": files}
+                if (method, path) == ("PATCH", "/credentials/fields"):
+                    patches.append(body)
+                    return {"status": "ok"}
+                if (method, path) != ("POST", "/requests/api-call"):
+                    raise AssertionError((method, path))
+                auth_index = body["auth_index"]
                 if auth_index in codex:
-                    assert headers["Chatgpt-Account-Id"] == f"acct-{auth_index}"
-                    return {"rate_limit": {"allowed": True, "primary_window": {
+                    assert body["header"]["Chatgpt-Account-Id"] == f"acct-{auth_index}"
+                    usage = {"rate_limit": {"allowed": True, "primary_window": {
                         "used_percent": 40, "limit_window_seconds": 604800, "reset_at": codex[auth_index]}}}
+                    return {"status_code": 200, "body": json.dumps(usage)}
                 raise OSError("claude usage unavailable")
 
-        api = Api()
+        api = Api("http://127.0.0.1", "unused")
         with u.connect(self.db_path) as db:
             u.Prioritizer(self.db_path, api, 300, 90).once(db)
             rows = {r["auth_index"]: dict(r) for r in db.execute("SELECT * FROM quotas")}
-        self.assertEqual(api.patches, [{"name": "codex-a.json", "priority": 10}, {"name": "codex-b.json", "priority": 20}])
+        self.assertEqual(patches, [{"name": "codex-a.json", "priority": 10}, {"name": "codex-b.json", "priority": 20}])
         self.assertEqual((rows["b"]["position"], rows["a"]["position"]), (1, 2))
         self.assertEqual(rows["c"]["error"], "claude usage unavailable")
         with u.connect(self.db_path) as db:
