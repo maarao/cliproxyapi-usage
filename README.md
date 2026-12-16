@@ -2,7 +2,7 @@
 
 Usage history and a dashboard for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
 
-CLIProxyAPI (v7 and later) no longer keeps usage totals. It publishes one record per request
+CLIProxyAPI v8 publishes one usage record per request
 to a queue that readers drain destructively and that expires after
 `redis-usage-queue-retention-seconds`. This service drains that queue into
 SQLite every few seconds and serves:
@@ -26,26 +26,31 @@ It is one Python file with no dependencies beyond the standard library.
 
 ## Requirements on the proxy
 
-In CLIProxyAPI's config:
+Use CLIProxyAPI with the [v8 management API](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.28/internal/api/server_management_v8.go).
+Pass the proxy origin to `--proxy-url`. The collector adds `/v8/management`.
 
-- `remote-management.secret-key` set (and `allow-remote: true` if the
-  collector connects from another address)
-- `usage-statistics-enabled: true`
-- `redis-usage-queue-retention-seconds` long enough to cover collector
-  downtime, e.g. `3600`
+In the v8 config, set `management.secret-key` and enable
+`management.allow-remote` if the collector connects from another address.
+Under `observability.usage`, set `usage-statistics-enabled: true` and make
+`redis-usage-queue-retention-seconds` long enough to cover collector downtime
+(up to 3600 seconds).
 
-The collector reads `/v0/management/usage-queue` and `/v0/management/auth-files`;
-reset-aware priority also uses `/v0/management/api-call` and
-`PATCH /v0/management/auth-files/fields`.
-Nothing else should drain the usage queue, or records are split between readers.
+| Operation | Route under `/v8/management` |
+| --- | --- |
+| Drain usage into SQLite | `GET /observability/usage/queue?count=500` |
+| Read account labels and priorities | `GET /credentials` |
+| Read quota windows with the selected account | `POST /requests/api-call` |
+| Update changed priorities | `PATCH /credentials/fields` |
+
+Only the last two operations require reset-aware priority. Keep a single
+queue reader. Even a manual GET removes records from the queue.
 
 ## Reset-aware priority (optional)
 
 CLIProxyAPI has no routing strategy that looks at rate-limit resets, but it
 prefers higher-`priority` credentials for new sessions. With `--prioritize`,
-every few minutes the service reads each Claude and Codex account's windows
-(through the proxy's `/api-call`, the same calls its web panel makes) and sets
-priorities so that, per provider:
+the service reads each Claude and Codex account's quota windows every few
+minutes and sets priorities for each provider in this order.
 
 1. accounts that are usable come first: not limited, under
    `--short-window-limit` (default 90%) of the short window (e.g. Claude's
